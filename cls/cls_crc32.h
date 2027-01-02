@@ -299,8 +299,8 @@ static inline uint32_t cls_crc32_le32(const uint8_t *p) {
   return v;
 }
 
-/* Raw accumulator variant: start with 0xFFFFFFFFu, finish with ^ 0xFFFFFFFFu. */
-static inline uint32_t cls_crc32_acc(uint32_t crc, const uint8_t *data, size_t len) {
+/* Scalar raw-accumulator variant: start 0xFFFFFFFFu, finish with ^ 0xFFFFFFFFu. */
+static inline uint32_t cls_crc32_acc_scalar(uint32_t crc, const uint8_t *data, size_t len) {
   if (!data || len == 0u) return crc;
   const uint8_t *p = data;
   size_t n = len;
@@ -322,6 +322,147 @@ static inline uint32_t cls_crc32_acc(uint32_t crc, const uint8_t *data, size_t l
     crc = cls_crc32_sb8[0][(crc ^ *p++) & 0xFFu] ^ (crc >> 8);
   }
   return crc;
+}
+
+/*
+ * Optional runtime-dispatched PCLMULQDQ CRC-32 (IEEE 802.3) fold path.
+ * Adapted from libdeflate's x86/crc32_pclmul_template.h (Eric Biggers, MIT):
+ * 128-bit folding with carryless multiply, PCLMULQDQ+SSE4.1 only, selected at
+ * run time via CPU feature detection; scalar slice-by-8 is the fallback on
+ * non-x86, older x86 CPUs, and tiny (< 128 byte) buffers.  Bit-exact with the
+ * scalar path (same IEEE CRC-32, same raw accumulator convention).
+ */
+#if (defined(__x86_64__) || defined(__i386__)) && \
+    (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(__clang__) || __GNUC__ >= 5) && \
+    !defined(CLS_CRC32_NO_PCLMUL)
+#define CLS_CRC32_HAVE_PCLMUL 1
+#include <immintrin.h>
+
+static const uint8_t cls_crc32_shift_tab[48] = {
+  0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+  0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+  0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+  0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+  0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+  0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+};
+
+#define CLS_CRC32_X159_MODG 0xae689191ULL
+#define CLS_CRC32_X95_MODG  0xccaa009eULL
+#define CLS_CRC32_X287_MODG 0xf1da05aaULL
+#define CLS_CRC32_X223_MODG 0x81256527ULL
+#define CLS_CRC32_X543_MODG 0x8f352d95ULL
+#define CLS_CRC32_X479_MODG 0x1d9513d7ULL
+#define CLS_CRC32_X1055_MODG 0x33fff533ULL
+#define CLS_CRC32_X991_MODG 0x910eeec1ULL
+#define CLS_CRC32_BARRETT_1 0xb4e5b025f7011641ULL
+#define CLS_CRC32_BARRETT_2 0x00000001db710641ULL
+
+static __attribute__((target("pclmul,sse4.1"))) __m128i
+cls_crc32_fold128(__m128i src, __m128i dst, __m128i mults) {
+  dst = _mm_xor_si128(dst, _mm_clmulepi64_si128(src, mults, 0x00));
+  dst = _mm_xor_si128(dst, _mm_clmulepi64_si128(src, mults, 0x11));
+  return dst;
+}
+
+/* Fold x with the final 1..15 bytes at p; assumes p + len - 16 is in bounds. */
+static __attribute__((target("pclmul,sse4.1"))) __m128i
+cls_crc32_fold_tail(__m128i x, const uint8_t *p, size_t len, __m128i mults) {
+  __m128i lshift = _mm_loadu_si128((const __m128i *)(const void *)&cls_crc32_shift_tab[len]);
+  __m128i rshift = _mm_loadu_si128((const __m128i *)(const void *)&cls_crc32_shift_tab[len + 16]);
+  __m128i x0 = _mm_shuffle_epi8(x, lshift);
+  __m128i x1 = _mm_blendv_epi8(_mm_shuffle_epi8(x, rshift),
+                               _mm_loadu_si128((const __m128i *)(const void *)(p + len - 16)),
+                               rshift);
+  return cls_crc32_fold128(x0, x1, mults);
+}
+
+static __attribute__((target("pclmul,sse4.1"))) uint32_t
+cls_crc32_pclmul_acc(uint32_t crc, const uint8_t *p, size_t len) {
+  const __m128i mults_8v = _mm_set_epi64x((long long)CLS_CRC32_X991_MODG, (long long)CLS_CRC32_X1055_MODG);
+  const __m128i mults_4v = _mm_set_epi64x((long long)CLS_CRC32_X479_MODG, (long long)CLS_CRC32_X543_MODG);
+  const __m128i mults_2v = _mm_set_epi64x((long long)CLS_CRC32_X223_MODG, (long long)CLS_CRC32_X287_MODG);
+  const __m128i mults_1v = _mm_set_epi64x((long long)CLS_CRC32_X95_MODG, (long long)CLS_CRC32_X159_MODG);
+  const __m128i mults_128b = _mm_set_epi64x((long long)CLS_CRC32_X95_MODG, (long long)CLS_CRC32_X159_MODG);
+  const __m128i barrett = _mm_set_epi64x((long long)CLS_CRC32_BARRETT_2, (long long)CLS_CRC32_BARRETT_1);
+  __m128i v0, v1, v2, v3, v4, v5, v6, v7;
+  __m128i x0 = _mm_cvtsi32_si128((int)crc);
+  __m128i x1;
+
+  v0 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(p + 0)), x0);
+  v1 = _mm_loadu_si128((const __m128i *)(const void *)(p + 16));
+  v2 = _mm_loadu_si128((const __m128i *)(const void *)(p + 32));
+  v3 = _mm_loadu_si128((const __m128i *)(const void *)(p + 48));
+  v4 = _mm_loadu_si128((const __m128i *)(const void *)(p + 64));
+  v5 = _mm_loadu_si128((const __m128i *)(const void *)(p + 80));
+  v6 = _mm_loadu_si128((const __m128i *)(const void *)(p + 96));
+  v7 = _mm_loadu_si128((const __m128i *)(const void *)(p + 112));
+  p += 128;
+
+  while (len >= 256) {
+    v0 = cls_crc32_fold128(v0, _mm_loadu_si128((const __m128i *)(const void *)(p + 0)), mults_8v);
+    v1 = cls_crc32_fold128(v1, _mm_loadu_si128((const __m128i *)(const void *)(p + 16)), mults_8v);
+    v2 = cls_crc32_fold128(v2, _mm_loadu_si128((const __m128i *)(const void *)(p + 32)), mults_8v);
+    v3 = cls_crc32_fold128(v3, _mm_loadu_si128((const __m128i *)(const void *)(p + 48)), mults_8v);
+    v4 = cls_crc32_fold128(v4, _mm_loadu_si128((const __m128i *)(const void *)(p + 64)), mults_8v);
+    v5 = cls_crc32_fold128(v5, _mm_loadu_si128((const __m128i *)(const void *)(p + 80)), mults_8v);
+    v6 = cls_crc32_fold128(v6, _mm_loadu_si128((const __m128i *)(const void *)(p + 96)), mults_8v);
+    v7 = cls_crc32_fold128(v7, _mm_loadu_si128((const __m128i *)(const void *)(p + 112)), mults_8v);
+    p += 128;
+    len -= 128;
+  }
+
+  v0 = cls_crc32_fold128(v0, v4, mults_4v);
+  v1 = cls_crc32_fold128(v1, v5, mults_4v);
+  v2 = cls_crc32_fold128(v2, v6, mults_4v);
+  v3 = cls_crc32_fold128(v3, v7, mults_4v);
+  if (len & 64) {
+    v0 = cls_crc32_fold128(v0, _mm_loadu_si128((const __m128i *)(const void *)(p + 0)), mults_4v);
+    v1 = cls_crc32_fold128(v1, _mm_loadu_si128((const __m128i *)(const void *)(p + 16)), mults_4v);
+    v2 = cls_crc32_fold128(v2, _mm_loadu_si128((const __m128i *)(const void *)(p + 32)), mults_4v);
+    v3 = cls_crc32_fold128(v3, _mm_loadu_si128((const __m128i *)(const void *)(p + 48)), mults_4v);
+    p += 64;
+  }
+  v0 = cls_crc32_fold128(v0, v2, mults_2v);
+  v1 = cls_crc32_fold128(v1, v3, mults_2v);
+  if (len & 32) {
+    v0 = cls_crc32_fold128(v0, _mm_loadu_si128((const __m128i *)(const void *)(p + 0)), mults_2v);
+    v1 = cls_crc32_fold128(v1, _mm_loadu_si128((const __m128i *)(const void *)(p + 16)), mults_2v);
+    p += 32;
+  }
+  v0 = cls_crc32_fold128(v0, v1, mults_1v);
+  if (len & 16) {
+    v0 = cls_crc32_fold128(v0, _mm_loadu_si128((const __m128i *)(const void *)p), mults_1v);
+    p += 16;
+  }
+  x0 = v0;
+
+  len &= 15;
+  if (len) {
+    x0 = cls_crc32_fold_tail(x0, p, len, mults_128b);
+  }
+  /* Multiply the 128-bit message polynomial by x^32 and reduce mod G(x). */
+  x0 = _mm_xor_si128(_mm_clmulepi64_si128(x0, mults_128b, 0x10), _mm_bsrli_si128(x0, 8));
+  x1 = _mm_clmulepi64_si128(x0, barrett, 0x00);
+  x1 = _mm_clmulepi64_si128(x1, barrett, 0x10);
+  x0 = _mm_xor_si128(x0, x1);
+  return (uint32_t)_mm_extract_epi32(x0, 2);
+}
+
+static inline int cls_crc32_have_pclmul(void) {
+  return __builtin_cpu_supports("pclmul") && __builtin_cpu_supports("sse4.1");
+}
+#endif /* x86 GCC/Clang PCLMUL */
+
+/* Raw accumulator variant: start with 0xFFFFFFFFu, finish with ^ 0xFFFFFFFFu. */
+static inline uint32_t cls_crc32_acc(uint32_t crc, const uint8_t *data, size_t len) {
+  if (!data || len == 0u) return crc;
+#ifdef CLS_CRC32_HAVE_PCLMUL
+  if (len >= 128u && cls_crc32_have_pclmul())
+    return cls_crc32_pclmul_acc(crc, data, len);
+#endif
+  return cls_crc32_acc_scalar(crc, data, len);
 }
 
 /* Standard IEEE CRC-32 update: pass crc=0u for the first chunk. */

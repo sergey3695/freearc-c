@@ -601,7 +601,7 @@ extern "C" CLS_EXPORT int __cdecl ClsMain(int op, CLS_CALLBACK callback,
     uint64_t cmem = (uint64_t)blk_size * 5ULL + (1ULL << 20);
     if (cmem > (uint64_t)INT_MAX)
       cmem = (uint64_t)INT_MAX;
-    uint64_t dmem = (uint64_t)BCM_MAX_BLK * 5ULL + (1ULL << 20);
+    uint64_t dmem = (uint64_t)blk_size * 5ULL + (1ULL << 20);
     if (dmem > (uint64_t)INT_MAX)
       dmem = (uint64_t)INT_MAX;
     callback(instance, CLS_MEMORY, NULL, (int)cmem);

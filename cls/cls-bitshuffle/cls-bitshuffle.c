@@ -247,17 +247,37 @@ static uint32_t detect_bytedelta_stride(const uint8_t *buf, size_t len) {
   return best_s;
 }
 
+/* Tile rows so each pass over the strided columns stays inside L1/L2 cache
+ * (bit-exact with the untiled column-major loop; only loop order changes). */
+static size_t bytedelta_tile_rows(size_t rows, uint32_t stride) {
+  size_t t = 32768u / (size_t)stride;
+  if (t < 64u) t = 64u;
+  if (t > rows) t = rows;
+  return t;
+}
+
 static void bytedelta_encode(const uint8_t *src, uint8_t *dst, size_t len,
                              uint32_t stride) {
   size_t rows = len / (size_t)stride;
   size_t main_bytes = rows * (size_t)stride;
-  for (uint32_t col = 0; col < stride; ++col) {
-    uint8_t prev = 0;
-    uint8_t *out = dst + (size_t)col * rows;
-    for (size_t r = 0; r < rows; ++r) {
-      uint8_t v = src[r * (size_t)stride + (size_t)col];
-      out[r] = (uint8_t)(v - prev);
-      prev = v;
+  size_t tile = bytedelta_tile_rows(rows, stride);
+  uint8_t prev[64];
+  memset(prev, 0, sizeof(prev));
+  for (size_t r0 = 0; r0 < rows; r0 += tile) {
+    size_t r1 = r0 + tile;
+    if (r1 > rows) r1 = rows;
+    const uint8_t *tile_src = src + r0 * (size_t)stride;
+    for (uint32_t col = 0; col < stride; ++col) {
+      uint8_t pv = prev[col];
+      uint8_t *out = dst + (size_t)col * rows + r0;
+      const uint8_t *in = tile_src + (size_t)col;
+      for (size_t r = r0; r < r1; ++r) {
+        uint8_t v = *in;
+        in += stride;
+        *out++ = (uint8_t)(v - pv);
+        pv = v;
+      }
+      prev[col] = pv;
     }
   }
   if (len > main_bytes)
@@ -268,12 +288,23 @@ static void bytedelta_decode(const uint8_t *src, uint8_t *dst, size_t len,
                              uint32_t stride) {
   size_t rows = len / (size_t)stride;
   size_t main_bytes = rows * (size_t)stride;
-  for (uint32_t col = 0; col < stride; ++col) {
-    uint8_t acc = 0;
-    const uint8_t *in = src + (size_t)col * rows;
-    for (size_t r = 0; r < rows; ++r) {
-      acc = (uint8_t)(acc + in[r]);
-      dst[r * (size_t)stride + (size_t)col] = acc;
+  size_t tile = bytedelta_tile_rows(rows, stride);
+  uint8_t acc[64];
+  memset(acc, 0, sizeof(acc));
+  for (size_t r0 = 0; r0 < rows; r0 += tile) {
+    size_t r1 = r0 + tile;
+    if (r1 > rows) r1 = rows;
+    uint8_t *tile_dst = dst + r0 * (size_t)stride;
+    for (uint32_t col = 0; col < stride; ++col) {
+      uint8_t av = acc[col];
+      const uint8_t *in = src + (size_t)col * rows + r0;
+      uint8_t *out = tile_dst + (size_t)col;
+      for (size_t r = r0; r < r1; ++r) {
+        av = (uint8_t)(av + *in++);
+        *out = av;
+        out += stride;
+      }
+      acc[col] = av;
     }
   }
   if (len > main_bytes)
