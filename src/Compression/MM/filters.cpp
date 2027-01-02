@@ -449,8 +449,169 @@ filter_init (fltst *fs, int order, int shift, int mode) {
     fs->mode = mode;
 }
 
+#if TTA_FILTER_SSE41
+/* Encoder-side vector mirror of filter_decompress_sse41/avx2: the dot product
+   and qm adaptation use the same modulo-2^32 arithmetic, so the residual is
+   bit-identical to the scalar filter_compress. */
+__attribute__((target("sse4.1")))
+static __inline void
+filter_compress_sse41 (fltst *fs, int32 *in) {
+    int32 *pA, *pB;
+    int32 out, sum;
+
+    sum = filter_dot_sse41 (fs->pl, fs->qm, fs->order, fs->round);
+    out = *in - (sum >> fs->shift);
+
+    pA = fs->pl + fs->order;
+    *pA = *in;
+
+    if (!fs->mode) {
+        pB = fs->pl + fs->order - 1;
+        *(pB-0) = *(pA-0) - *(pB-0);
+        *(pB-1) = *(pA-1) - *(pB-1);
+        *(pB-2) = *(pA-2) - *(pB-2);
+    }
+
+    if (out < 0)
+        filter_adapt_sse41 (fs->qm, fs->px, fs->order, 1);
+    else if (out > 0)
+        filter_adapt_sse41 (fs->qm, fs->px, fs->order, 0);
+
+    pA = fs->px + fs->order;
+    pB = fs->pl + fs->order;
+
+    *(pA-0) = ((*(pB-0) >> 28) & 8) - 4;
+    *(pA-1) = ((*(pB-1) >> 29) & 4) - 2;
+    *(pA-2) = ((*(pB-2) >> 29) & 4) - 2;
+    *(pA-3) = ((*(pB-3) >> 30) & 2) - 1;
+
+    if (fs->px + fs->order == fs->dx + (BUF_SIZE-1)) {
+        memcpy(fs->dx, fs->px + 1, fs->order * sizeof(int32)); fs->px = fs->dx;
+    } else  fs->px++;
+
+    if (fs->pl + fs->order == fs->dl + (BUF_SIZE-1)) {
+        memcpy(fs->dl, fs->pl + 1, fs->order * sizeof(int32)); fs->pl = fs->dl;
+    } else fs->pl++;
+
+    *in = out;
+}
+
+__attribute__((target("avx2")))
+static __inline void
+filter_compress_avx2 (fltst *fs, int32 *in) {
+    int32 *pA, *pB;
+    int32 out, sum;
+
+    sum = filter_dot_avx2 (fs->pl, fs->qm, fs->order, fs->round);
+    out = *in - (sum >> fs->shift);
+
+    pA = fs->pl + fs->order;
+    *pA = *in;
+
+    if (!fs->mode) {
+        pB = fs->pl + fs->order - 1;
+        *(pB-0) = *(pA-0) - *(pB-0);
+        *(pB-1) = *(pA-1) - *(pB-1);
+        *(pB-2) = *(pA-2) - *(pB-2);
+    }
+
+    if (out < 0)
+        filter_adapt_avx2 (fs->qm, fs->px, fs->order, 1);
+    else if (out > 0)
+        filter_adapt_avx2 (fs->qm, fs->px, fs->order, 0);
+
+    pA = fs->px + fs->order;
+    pB = fs->pl + fs->order;
+
+    *(pA-0) = ((*(pB-0) >> 28) & 8) - 4;
+    *(pA-1) = ((*(pB-1) >> 29) & 4) - 2;
+    *(pA-2) = ((*(pB-2) >> 29) & 4) - 2;
+    *(pA-3) = ((*(pB-3) >> 30) & 2) - 1;
+
+    if (fs->px + fs->order == fs->dx + (BUF_SIZE-1)) {
+        memcpy(fs->dx, fs->px + 1, fs->order * sizeof(int32)); fs->px = fs->dx;
+    } else  fs->px++;
+
+    if (fs->pl + fs->order == fs->dl + (BUF_SIZE-1)) {
+        memcpy(fs->dl, fs->pl + 1, fs->order * sizeof(int32)); fs->pl = fs->dl;
+    } else fs->pl++;
+
+    *in = out;
+}
+
+__attribute__((target("sse4.1")))
+static void
+filters_compress_sse41 (int32 *data, unsigned long len, long level, long byte_size) {
+    fltst fst1, fst2, fst3;
+
+    int32 *p = data;
+    int32 tmp, last;
+
+    int *f1 = flt_set[0][level-1][byte_size-1];
+    int *f2 = flt_set[1][level-1][byte_size-1];
+    int *f3 = flt_set[2][level-1][byte_size-1];
+
+    filter_init (&fst1, f1[0], f1[1], f1[2]);
+    filter_init (&fst2, f2[0], f2[1], f2[2]);
+    filter_init (&fst3, f3[0], f3[1], f3[2]);
+
+    for (last = 0; p < data + len; p++) {
+        tmp = *p; switch (byte_size) {
+        case 1: *p -= PREDICTOR1(last, 4); break;
+        case 2: *p -= PREDICTOR1(last, 5); break;
+        case 3: *p -= PREDICTOR1(last, 5); break;
+        case 4: *p -= last; break;
+        } last = tmp;
+
+        if (fst1.order) filter_compress_sse41 (&fst1, p);
+        if (fst2.order) filter_compress_sse41 (&fst2, p);
+        if (fst3.order) filter_compress_sse41 (&fst3, p);
+    }
+}
+
+__attribute__((target("avx2")))
+static void
+filters_compress_avx2 (int32 *data, unsigned long len, long level, long byte_size) {
+    fltst fst1, fst2, fst3;
+
+    int32 *p = data;
+    int32 tmp, last;
+
+    int *f1 = flt_set[0][level-1][byte_size-1];
+    int *f2 = flt_set[1][level-1][byte_size-1];
+    int *f3 = flt_set[2][level-1][byte_size-1];
+
+    filter_init (&fst1, f1[0], f1[1], f1[2]);
+    filter_init (&fst2, f2[0], f2[1], f2[2]);
+    filter_init (&fst3, f3[0], f3[1], f3[2]);
+
+    for (last = 0; p < data + len; p++) {
+        tmp = *p; switch (byte_size) {
+        case 1: *p -= PREDICTOR1(last, 4); break;
+        case 2: *p -= PREDICTOR1(last, 5); break;
+        case 3: *p -= PREDICTOR1(last, 5); break;
+        case 4: *p -= last; break;
+        } last = tmp;
+
+        if (fst1.order) filter_compress_avx2 (&fst1, p);
+        if (fst2.order) filter_compress_avx2 (&fst2, p);
+        if (fst3.order) filter_compress_avx2 (&fst3, p);
+    }
+}
+#endif
+
 void
 filters_compress (int32 *data, unsigned long len, long level, long byte_size) {
+#if TTA_FILTER_SSE41
+    if (tta_have_avx2()) {
+        filters_compress_avx2 (data, len, level, byte_size);
+        return;
+    }
+    if (tta_have_sse41()) {
+        filters_compress_sse41 (data, len, level, byte_size);
+        return;
+    }
+#endif
     fltst fst1, fst2, fst3;
 
     int32 *p = data;

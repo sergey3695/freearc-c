@@ -2,6 +2,12 @@
 // (c) Joachim Henke
 // GPL'ed code of Tornado - fast LZ77 compression algorithm.
 #include "../Compression.h"
+#if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#define TOR_HAVE_SSE2 1
+#else
+#define TOR_HAVE_SSE2 0
+#endif
 #include "MatchFinder.cpp"
 #include "EntropyCoder.cpp"
 #include "LZ77_Coder.cpp"
@@ -492,17 +498,29 @@ finished:
 // the cursor has not yet advanced over them.
 static inline void tor_copy16 (BYTE *d, const BYTE *s)
 {
+#if TOR_HAVE_SSE2
+    __m128i v = _mm_loadu_si128 ((const __m128i*) s);
+    _mm_storeu_si128 ((__m128i*) d, v);
+#else
     uint64 a, b;
     memcpy (&a, s,    8); memcpy (&b, s+8,  8);
     memcpy (d,  &a,   8); memcpy (d+8, &b,  8);
+#endif
 }
 static inline void tor_copy32 (BYTE *d, const BYTE *s)
 {
+#if TOR_HAVE_SSE2
+    __m128i a = _mm_loadu_si128 ((const __m128i*) s);
+    __m128i b = _mm_loadu_si128 ((const __m128i*) (s+16));
+    _mm_storeu_si128 ((__m128i*) d, a);
+    _mm_storeu_si128 ((__m128i*) (d+16), b);
+#else
     uint64 a, b, c, e;
     memcpy (&a, s,     8); memcpy (&b, s+8,  8);
     memcpy (&c, s+16,  8); memcpy (&e, s+24, 8);
     memcpy (d,    &a,  8); memcpy (d+8,  &b, 8);
     memcpy (d+16, &c,  8); memcpy (d+24, &e, 8);
+#endif
 }
 
 // Copies an LZ77 match of len bytes from dst-dist to dst, dst > src.
@@ -523,13 +541,16 @@ static inline void tor_copy_match (BYTE *dst, const BYTE *src, UINT len, UINT di
         return;
     }
     if (dist >= 32) {
-        do { memcpy (dst, src, 32); dst += 32; src += 32; len -= 32; } while (len >= 32);
+        do { tor_copy32 (dst, src); dst += 32; src += 32; len -= 32; } while (len >= 32);
     } else if (dist >= 16) {
-        do { memcpy (dst, src, 16); dst += 16; src += 16; len -= 16; } while (len >= 16);
+        do { tor_copy16 (dst, src); dst += 16; src += 16; len -= 16; } while (len >= 16);
     } else if (dist >= 8) {
         do { memcpy (dst, src, 8);  dst += 8;  src += 8;  len -= 8;  } while (len >= 8);
+    } else if (dist == 1) {
+        memset (dst, *src, len);
+        return;
     } else {
-        // dist 1..7: the repeat period is shorter than a machine word, so build
+        // dist 2..7: the repeat period is shorter than a machine word, so build
         // the pattern with byte stores (identical to the original loop; every
         // read src[i] aliases an already written dst[i-dist]).
         while (len >= 8) {

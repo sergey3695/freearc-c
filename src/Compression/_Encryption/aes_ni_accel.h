@@ -365,20 +365,10 @@ static inline FREEARC_AESNI_TARGET __m128i fa_gcm_bswap128(__m128i v) {
   return _mm_shuffle_epi8(v, mask);
 }
 
-/* Computes a * b mod (x^128 + x^127 + x^126 + x^121 + 1) in reflected domain */
-static inline FREEARC_AESNI_TARGET __m128i fa_ghash_mul_pclmul(__m128i a,
-                                                               __m128i b) {
-  /* Karatsuba 128x128 carry-less multiply -> 256-bit (tmp6:tmp3) */
-  __m128i tmp3 = _mm_clmulepi64_si128(a, b, 0x00);
-  __m128i tmp4 = _mm_clmulepi64_si128(a, b, 0x10);
-  __m128i tmp5 = _mm_clmulepi64_si128(a, b, 0x01);
-  __m128i tmp6 = _mm_clmulepi64_si128(a, b, 0x11);
-  tmp4 = _mm_xor_si128(tmp4, tmp5);
-  tmp5 = _mm_slli_si128(tmp4, 8);
-  tmp4 = _mm_srli_si128(tmp4, 8);
-  tmp3 = _mm_xor_si128(tmp3, tmp5);
-  tmp6 = _mm_xor_si128(tmp6, tmp4);
-
+/* Shift 256-bit unreduced product (hi:lo) left by 1 bit and reduce modulo
+   (x^128 + x^127 + x^126 + x^121 + 1) in reflected GF(2^128). */
+static inline FREEARC_AESNI_TARGET __m128i fa_ghash_reduce_pclmul(__m128i tmp3,
+                                                                  __m128i tmp6) {
   /* Shift 256-bit product left by 1 bit for reflected GF(2^128) */
   __m128i tmp7 = _mm_srli_epi32(tmp3, 31);
   __m128i tmp8 = _mm_srli_epi32(tmp6, 31);
@@ -403,8 +393,8 @@ static inline FREEARC_AESNI_TARGET __m128i fa_ghash_mul_pclmul(__m128i a,
 
   /* Second reduction phase */
   __m128i tmp2 = _mm_srli_epi32(tmp3, 1);
-  tmp4 = _mm_srli_epi32(tmp3, 2);
-  tmp5 = _mm_srli_epi32(tmp3, 7);
+  __m128i tmp4 = _mm_srli_epi32(tmp3, 2);
+  __m128i tmp5 = _mm_srli_epi32(tmp3, 7);
   tmp2 = _mm_xor_si128(tmp2, tmp4);
   tmp2 = _mm_xor_si128(tmp2, tmp5);
   tmp2 = _mm_xor_si128(tmp2, tmp8);
@@ -412,9 +402,60 @@ static inline FREEARC_AESNI_TARGET __m128i fa_ghash_mul_pclmul(__m128i a,
   return _mm_xor_si128(tmp6, tmp3);
 }
 
-static inline FREEARC_AESNI_TARGET __m128i
+/* Computes a * b mod (x^128 + x^127 + x^126 + x^121 + 1) in reflected domain.
+   Marked noinline because the hot 128-byte path uses aggregated delayed
+   reduction directly; this helper only serves powers8 (7x/chunk) and tail. */
+static FREEARC_AESNI_TARGET __attribute__((noinline)) __m128i
+fa_ghash_mul_pclmul(__m128i a, __m128i b) {
+  __m128i lo = _mm_clmulepi64_si128(a, b, 0x00);
+  __m128i mid = _mm_xor_si128(_mm_clmulepi64_si128(a, b, 0x10),
+                              _mm_clmulepi64_si128(a, b, 0x01));
+  __m128i hi = _mm_clmulepi64_si128(a, b, 0x11);
+  lo = _mm_xor_si128(lo, _mm_slli_si128(mid, 8));
+  hi = _mm_xor_si128(hi, _mm_srli_si128(mid, 8));
+  return fa_ghash_reduce_pclmul(lo, hi);
+}
+
+/* H^1..H^8 for the message key.  The 8-way aggregated update with delayed
+   reduction below replaces 8 serial y=(y^d)*H multiplies and 8 reductions with
+   8 independent carry-less products followed by a single GF(2^128) reduction.
+   Algebraically identical to the block-by-block recurrence (bit-identical tags)
+   while keeping .text compact. */
+static inline FREEARC_AESNI_TARGET void
+fa_ghash_powers8(__m128i h, __m128i hp[8]) {
+  hp[0] = h;
+  for (int i = 1; i < 8; i++)
+    hp[i] = fa_ghash_mul_pclmul(hp[i - 1], h);
+}
+
+static FREEARC_AESNI_TARGET __attribute__((noinline)) __m128i
 fa_ghash_update_pclmul(__m128i y, __m128i h_ref, const uint8_t *data,
                        size_t len) {
+  if (len >= 128) {
+    __m128i hp[8];
+    fa_ghash_powers8(h_ref, hp);
+    while (len >= 128) {
+      __m128i lo = _mm_setzero_si128();
+      __m128i mid = _mm_setzero_si128();
+      __m128i hi = _mm_setzero_si128();
+      for (int i = 0; i < 8; i++) {
+        __m128i d = fa_gcm_bswap128(
+            _mm_loadu_si128((const __m128i *)(data + (size_t)i * 16)));
+        if (i == 0)
+          d = _mm_xor_si128(y, d);
+        __m128i h = hp[7 - i];
+        lo = _mm_xor_si128(lo, _mm_clmulepi64_si128(d, h, 0x00));
+        mid = _mm_xor_si128(mid, _mm_clmulepi64_si128(d, h, 0x10));
+        mid = _mm_xor_si128(mid, _mm_clmulepi64_si128(d, h, 0x01));
+        hi = _mm_xor_si128(hi, _mm_clmulepi64_si128(d, h, 0x11));
+      }
+      lo = _mm_xor_si128(lo, _mm_slli_si128(mid, 8));
+      hi = _mm_xor_si128(hi, _mm_srli_si128(mid, 8));
+      y = fa_ghash_reduce_pclmul(lo, hi);
+      data += 128;
+      len -= 128;
+    }
+  }
   while (len >= 16) {
     __m128i d = fa_gcm_bswap128(_mm_loadu_si128((const __m128i *)data));
     y = fa_ghash_mul_pclmul(_mm_xor_si128(y, d), h_ref);
@@ -487,16 +528,6 @@ fa_aesni_gcm_crypt_and_tag(const fa_aesni_key *key, __m128i h_ref,
     _mm_storeu_si128((__m128i *)(out + pos + 80), o5);
     _mm_storeu_si128((__m128i *)(out + pos + 96), o6);
     _mm_storeu_si128((__m128i *)(out + pos + 112), o7);
-    if (is_encrypt) {
-      y = fa_ghash_mul_pclmul(_mm_xor_si128(y, fa_gcm_bswap128(o0)), h_ref);
-      y = fa_ghash_mul_pclmul(_mm_xor_si128(y, fa_gcm_bswap128(o1)), h_ref);
-      y = fa_ghash_mul_pclmul(_mm_xor_si128(y, fa_gcm_bswap128(o2)), h_ref);
-      y = fa_ghash_mul_pclmul(_mm_xor_si128(y, fa_gcm_bswap128(o3)), h_ref);
-      y = fa_ghash_mul_pclmul(_mm_xor_si128(y, fa_gcm_bswap128(o4)), h_ref);
-      y = fa_ghash_mul_pclmul(_mm_xor_si128(y, fa_gcm_bswap128(o5)), h_ref);
-      y = fa_ghash_mul_pclmul(_mm_xor_si128(y, fa_gcm_bswap128(o6)), h_ref);
-      y = fa_ghash_mul_pclmul(_mm_xor_si128(y, fa_gcm_bswap128(o7)), h_ref);
-    }
     pos += 128;
   }
   while (pos < len) {
@@ -507,10 +538,10 @@ fa_aesni_gcm_crypt_and_tag(const fa_aesni_key *key, __m128i h_ref,
     _mm_storeu_si128((__m128i *)ksb, ks);
     for (size_t i = 0; i < n; i++)
       out[pos + i] = (uint8_t)(in[pos + i] ^ ksb[i]);
-    if (is_encrypt)
-      y = fa_ghash_update_pclmul(y, h_ref, out + pos, n);
     pos += n;
   }
+  if (is_encrypt && len > 0)
+    y = fa_ghash_update_pclmul(y, h_ref, out, len);
 
   uint8_t lens[16];
   uint64_t abits = (uint64_t)aad_len * 8ULL;
